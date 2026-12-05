@@ -1,0 +1,439 @@
+local framework = {
+    classes = {};
+    functions = {};
+    hooks = {};
+    services = {};
+    modules = {};
+    settings = {
+        Enabled = true;
+        ShowFOV = true;
+        Snapline = true;
+        FOV = 180;
+        HitPart = "Head";
+        TargetNPCs = true;
+        TeamCheck = true;
+        Color = Color3.fromRGB(61, 210, 218);
+    };
+    status = { items = "resolving"; };
+    running = false;
+};
+
+local environment = type(getgenv) == "function" and getgenv() or shared;
+local previous = environment.FustStandalone;
+if type(previous) == "table" and type(previous.Unload) == "function" then previous:Unload(); end;
+
+framework.services.players = game:GetService("Players");
+framework.services.replicated_storage = game:GetService("ReplicatedStorage");
+framework.services.input = game:GetService("UserInputService");
+framework.services.run = game:GetService("RunService");
+do
+    local parent = framework;
+    local framework = {
+        classes = {};
+        functions = {};
+        profiles = {};
+    };
+
+    local function finite(value)
+        return type(value) == "number" and value == value and math.abs(value) < math.huge;
+    end;
+
+    local function vector(value)
+        return typeof(value) == "Vector3" and finite(value.X) and finite(value.Y) and finite(value.Z);
+    end;
+
+    framework.functions.acceleration = function(gravity)
+        if gravity == nil then
+            return Vector3.zero;
+        end;
+        if vector(gravity) then
+            return gravity;
+        end;
+        assert(finite(gravity), "Invalid projectile gravity");
+        return Vector3.new(0, -math.abs(gravity), 0);
+    end;
+
+    framework.functions.position = function(origin, velocity, acceleration, elapsed)
+        return origin + velocity * elapsed + acceleration * (0.5 * elapsed * elapsed);
+    end;
+
+    framework.functions.parameters = function(exclude)
+        local parameters = RaycastParams.new();
+        parameters.FilterType = Enum.RaycastFilterType.Exclude;
+        parameters.FilterDescendantsInstances = exclude or {};
+        parameters.IgnoreWater = false;
+        return parameters;
+    end;
+
+    framework.functions.bind_items = function(source)
+        if type(source) ~= "table" then return nil; end;
+        local getter = rawget(source, "Get");
+        local definitions = rawget(source, "Defs");
+        if type(getter) ~= "function" and type(definitions) ~= "table" then return nil; end;
+        local adapter = setmetatable({
+            Get = function(id)
+                local current = rawget(source, "Get");
+                if type(current) == "function" then return current(id); end;
+                local defs = rawget(source, "Defs");
+                return type(defs) == "table" and defs[id] or nil;
+            end;
+        }, { __index = source; });
+        framework.classes.Items = adapter;
+        framework.classes.ItemsSource = source;
+        return adapter;
+    end;
+
+    framework.functions.find_items = function(objects)
+        if type(objects) ~= "table" then return nil, "Runtime table enumeration unavailable"; end;
+        local found;
+        for index, object in ipairs(objects) do
+            if type(object) == "table" then
+                local defs = rawget(object, "Defs");
+                local bow = type(defs) == "table" and rawget(defs, "hunting_bow");
+                local gun = type(defs) == "table" and rawget(defs, "custom_smg");
+                if type(bow) == "table" and rawget(bow, "weapon") == "bow"
+                    and type(gun) == "table" and rawget(gun, "weapon") == "gun" then
+                    if found and found ~= object then return nil, "Multiple Fust Items tables found"; end;
+                    found = object;
+                end;
+            end;
+            if index % 1000 == 0 then task.wait(); end;
+        end;
+        if found then return framework.functions.bind_items(found); end;
+        return nil, "Fust Items table is not loaded yet";
+    end;
+
+    framework.functions.resolve_items = function()
+        if framework.classes.Items then return framework.classes.Items; end;
+        local runtimeReason;
+        if type(getgc) == "function" then
+            local ok, objects = pcall(getgc, true);
+            if ok then
+                local items, reason = framework.functions.find_items(objects);
+                if items then return items; end;
+                runtimeReason = reason;
+            else
+                runtimeReason = "Runtime enumeration failed: " .. tostring(objects);
+            end;
+        end;
+        local folder = game:GetService("ReplicatedStorage"):FindFirstChild("Fust");
+        local module = folder and folder:FindFirstChild("Items");
+        local reason = "Fust.Items is not available yet";
+        if module and module:IsA("ModuleScript") then
+            local ok, result = pcall(require, module);
+            local items = ok and framework.functions.bind_items(result);
+            if items then return items; end;
+            reason = ok and "Executor require did not return the Items API" or tostring(result);
+        end;
+        return nil, runtimeReason and (reason .. "; " .. runtimeReason) or reason;
+    end;
+
+    framework.functions.items = function()
+        local items, reason = framework.classes.Items;
+        if not items then items, reason = framework.functions.resolve_items(); end;
+        assert(items, "Fust Items unavailable: " .. tostring(reason));
+        return items;
+    end;
+
+    framework.functions.profile = function(weapon, ammoId)
+        local items = framework.functions.items();
+        local weaponId = type(weapon) == "string" and weapon or nil;
+        local definition = weaponId and items.Get(weaponId) or weapon;
+        assert(type(definition) == "table", "Expected a resolved weapon definition");
+        if definition.weapon == "bow" then
+            local bow = type(items.BowSpec) == "function" and items.BowSpec(definition) or definition.bow320;
+            bow = bow or {};
+            return {
+                weaponId = weaponId;
+                kind = "bow";
+                speed = (bow.speedBase or 95) + (bow.speedCharge or 125);
+                gravity = math.clamp(bow.gravity or 50, 0, 200);
+                life = 4.5;
+                loaded = bow.loaded == true;
+                chargeScale = items.BOW_DRAW and items.BOW_DRAW.scale;
+            };
+        end;
+        assert(definition.weapon == "gun", "Item is not a projectile weapon");
+        assert(finite(definition.speed) and definition.speed > 0, "Weapon speed missing");
+        assert(finite(definition.gravity) or vector(definition.gravity), "Gun gravity is absent from Items; controller default is unresolved");
+        local multiplier = type(items.AmmoSpeedMult) == "function" and items.AmmoSpeedMult(definition, ammoId or definition.ammo) or 1;
+        assert(finite(multiplier) and multiplier > 0, "Invalid ammo speed multiplier");
+        local speed = definition.speed * multiplier;
+        local life = definition.life;
+        if weaponId and type(items.GunLife) == "function" then
+            life = items.GunLife(weaponId, speed, life);
+        end;
+        assert(finite(life) and life > 0, "Gun lifetime is unresolved");
+        return {
+            weaponId = weaponId;
+            ammoId = ammoId;
+            kind = "gun";
+            speed = speed;
+            gravity = definition.gravity;
+            life = life;
+        };
+    end;
+
+    framework.functions.values = function(weapon, charge, ammoId)
+        local profile = weapon;
+        if type(weapon) == "string" then
+            profile = framework.functions.profile(weapon, ammoId);
+        elseif type(weapon) == "table" and weapon.weaponId then
+            profile = framework.functions.profile(weapon.weaponId, ammoId or weapon.ammoId);
+        elseif type(weapon) == "table" and weapon.weapon then
+            profile = framework.functions.profile(weapon, ammoId);
+        end;
+        assert(type(profile) == "table" and finite(profile.speed) and profile.speed > 0, "Invalid projectile speed");
+        assert(finite(profile.life) and profile.life > 0, "Invalid projectile lifetime");
+        local speed = profile.speed;
+        if profile.kind == "bow" then
+            charge = profile.loaded and 1 or math.clamp(finite(charge) and charge or 1, 0.15, 1);
+            local scale;
+            if type(profile.chargeScale) == "function" then
+                local ok, _, result = pcall(profile.chargeScale, charge);
+                if ok and finite(result) then scale = math.clamp(result, 0, 1); end;
+            end;
+            speed *= scale or (95 + 125 * charge) / 220;
+        end;
+        assert(finite(profile.gravity) or vector(profile.gravity), "Invalid projectile gravity");
+        return speed, profile.gravity, profile.life;
+    end;
+
+    setmetatable(framework.profiles, {
+        __index = function(_, weaponId) return framework.functions.profile(weaponId); end;
+    });
+
+    framework.functions.launch = function(origin, direction, weapon, charge, ammoId)
+        assert(vector(origin) and vector(direction) and direction.Magnitude > 0, "Invalid launch position/direction");
+        local speed, gravity, lifetime = framework.functions.values(weapon, charge, ammoId);
+        return {
+            origin = origin;
+            velocity = direction.Unit * speed;
+            acceleration = framework.functions.acceleration(gravity);
+            lifetime = lifetime;
+        };
+    end;
+
+    framework.functions.trace = function(projectile, parameters, options)
+        options = options or {};
+        local origin = projectile.origin;
+        local velocity = projectile.velocity;
+        local acceleration = projectile.acceleration;
+        local lifetime = projectile.lifetime;
+        assert(vector(origin) and vector(velocity) and vector(acceleration), "Invalid projectile vectors");
+        assert(finite(lifetime) and lifetime > 0, "Invalid lifetime");
+        local step = options.step or 1 / 120;
+        local limit = options.limit or 1024;
+        assert(finite(step) and step > 0 and finite(limit) and limit >= 1 and limit <= 8192, "Invalid simulation budget");
+        local cast = options.cast or function(position, direction, params)
+            return workspace:Raycast(position, direction, params);
+        end;
+        local elapsed, last = 0, origin;
+        local points = options.points and { origin } or nil;
+        for index = 1, math.floor(limit) do
+            local nextTime = math.min(elapsed + step, lifetime);
+            local position = framework.functions.position(origin, velocity, acceleration, nextTime);
+            local delta = position - last;
+            local hit = delta.Magnitude > 0.000001 and cast(last, delta, parameters) or nil;
+            if hit then
+                local fraction = math.clamp((hit.Position - last).Magnitude / delta.Magnitude, 0, 1);
+                local hitTime = elapsed + (nextTime - elapsed) * fraction;
+                if points then points[#points + 1] = hit.Position; end;
+                return {
+                    reason = "collision"; hit = hit; position = hit.Position; time = hitTime;
+                    velocity = velocity + acceleration * hitTime; steps = index; points = points;
+                };
+            end;
+            if points then points[#points + 1] = position; end;
+            elapsed, last = nextTime, position;
+            if elapsed >= lifetime then
+                return {
+                    reason = "expired"; position = last; time = elapsed;
+                    velocity = velocity + acceleration * elapsed; steps = index; points = points;
+                };
+            end;
+        end;
+        return {
+            reason = "budget"; position = last; time = elapsed;
+            velocity = velocity + acceleration * elapsed; steps = math.floor(limit); points = points;
+        };
+    end;
+
+    framework.functions.solve = function(origin, target, speed, gravity, lifetime, targetVelocity)
+        targetVelocity = targetVelocity or Vector3.zero;
+        assert(vector(origin) and vector(target) and vector(targetVelocity), "Invalid intercept vectors");
+        assert(finite(speed) and speed > 0 and finite(lifetime) and lifetime > 0, "Invalid intercept limits");
+        local acceleration = framework.functions.acceleration(gravity);
+        local offset = target - origin;
+        if offset.Magnitude < 0.0001 then return nil, "coincident"; end;
+        local function errorAt(elapsed)
+            local displacement = offset + targetVelocity * elapsed - acceleration * (0.5 * elapsed * elapsed);
+            return displacement:Dot(displacement) - speed * speed * elapsed * elapsed;
+        end;
+        local previous = 0;
+        for index = 1, 256 do
+            local elapsed = lifetime * index / 256;
+            if errorAt(elapsed) <= 0 then
+                local low, high = previous, elapsed;
+                for _ = 1, 28 do
+                    local middle = (low + high) * 0.5;
+                    if errorAt(middle) > 0 then low = middle; else high = middle; end;
+                end;
+                local travel = (low + high) * 0.5;
+                local impact = target + targetVelocity * travel;
+                local velocity = (impact - origin - acceleration * (0.5 * travel * travel)) / travel;
+                return { direction = velocity.Unit; velocity = velocity; time = travel; position = impact; };
+            end;
+            previous = elapsed;
+        end;
+        return nil, "no-intercept";
+    end;
+    parent.modules.simulation = framework;
+    parent.simulation = framework;
+end;
+
+framework.functions.choose_target = function(camera, mouse)
+    local settings = framework.settings;
+    local chosen, closest = nil, math.max(0, settings.FOV);
+    local localPlayer = framework.classes.player;
+    local function consider(model, player)
+        if not model or not model.Parent or model == localPlayer.Character then return; end;
+        if player and settings.TeamCheck and not player.Neutral and not localPlayer.Neutral
+            and player.Team ~= nil and player.Team == localPlayer.Team then return; end;
+        local humanoid = model:FindFirstChildOfClass("Humanoid");
+        if humanoid and humanoid.Health <= 0 then return; end;
+        local part = model:FindFirstChild(settings.HitPart);
+        if not part or not part:IsA("BasePart") then return; end;
+        local projected, onScreen = camera:WorldToViewportPoint(part.Position);
+        if not onScreen or projected.Z <= 0 then return; end;
+        local point = Vector2.new(projected.X, projected.Y);
+        local distance = (point - mouse).Magnitude;
+        if distance <= closest then
+            closest = distance;
+            chosen = { model = model; part = part; player = player; distance = distance; };
+        end;
+    end;
+    for _, player in ipairs(framework.services.players:GetPlayers()) do
+        if player ~= localPlayer then consider(player.Character, player); end;
+    end;
+    if settings.TargetNPCs then
+        local folder = workspace:FindFirstChild("Npcs");
+        if folder then
+            for _, model in ipairs(folder:GetChildren()) do
+                if model:IsA("Model") then consider(model); end;
+            end;
+        end;
+    end;
+    return chosen;
+end;
+
+framework.functions.update_visuals = function()
+    local circle, line = framework.hooks.circle, framework.hooks.snapline;
+    circle.Visible, line.Visible = false, false;
+    framework.Target = nil;
+    local camera, settings = workspace.CurrentCamera, framework.settings;
+    if not framework.running or not settings.Enabled or not camera
+        or framework.services.input:GetFocusedTextBox() then return; end;
+    local mouse = framework.services.input:GetMouseLocation();
+    if framework.services.input.TouchEnabled and not framework.services.input.KeyboardEnabled then
+        mouse = camera.ViewportSize * 0.5;
+    end;
+    circle.Position = mouse;
+    circle.Radius = math.max(0, settings.FOV);
+    circle.Color = settings.Color;
+    circle.Visible = settings.ShowFOV;
+    local chosen = framework.functions.choose_target(camera, mouse);
+    framework.Target = chosen;
+    if settings.Snapline and chosen then
+        local point = camera:WorldToViewportPoint(chosen.part.Position);
+        line.From = mouse;
+        line.To = Vector2.new(point.X, point.Y);
+        line.Color = settings.Color;
+        line.Visible = true;
+    end;
+end;
+
+framework.functions.unload = function()
+    framework.running = false;
+    local resolver = framework.resolver;
+    framework.resolver = nil;
+    framework.resolving = false;
+    if resolver then pcall(task.cancel, resolver); end;
+    if framework.hooks.render then framework.hooks.render:Disconnect(); framework.hooks.render = nil; end;
+    for _, key in { "circle", "snapline" } do
+        local object = framework.hooks[key];
+        framework.hooks[key] = nil;
+        if object then pcall(function() object:Remove(); end); end;
+    end;
+    framework.Target = nil;
+    if environment.FustStandalone == framework then environment.FustStandalone = nil; end;
+end;
+
+framework.functions.resolve_items = function()
+    if not framework.running or framework.resolving then return; end;
+    framework.resolving = true;
+    framework.status.items = "resolving";
+    framework.resolver = task.defer(function()
+        for attempt = 1, 10 do
+            if not framework.running then break; end;
+            local ok, result, reason = pcall(framework.modules.simulation.functions.resolve_items);
+            if not framework.running then break; end;
+            if ok and result then
+                framework.classes.items = result;
+                framework.status.items = "ready";
+                framework.status.error = nil;
+                break;
+            end;
+            framework.status.error = tostring(ok and reason or result);
+            if attempt == 10 then
+                framework.status.items = "unavailable";
+                warn("[Fust] Projectile item data unavailable: " .. framework.status.error);
+            else
+                task.wait(3);
+            end;
+        end;
+        framework.resolving = false;
+        framework.resolver = nil;
+    end);
+end;
+
+framework.functions.start = function()
+    if framework.running then return framework; end;
+    assert(Drawing and type(Drawing.new) == "function", "Drawing.new is required for the FOV circle and snapline");
+    framework.classes.player = framework.services.players.LocalPlayer;
+    assert(framework.classes.player, "Run FustStandalone on the client");
+    local ok, failure = pcall(function()
+        local circle = Drawing.new("Circle");
+        framework.hooks.circle = circle;
+        circle.Visible = false;
+        circle.Filled = false;
+        circle.Thickness = 1;
+        circle.NumSides = 64;
+        circle.Transparency = 1;
+        local line = Drawing.new("Line");
+        framework.hooks.snapline = line;
+        line.Visible = false;
+        line.Thickness = 1;
+        line.Transparency = 1;
+        framework.running = true;
+        framework.hooks.render = framework.services.run.RenderStepped:Connect(function()
+            local success, reason = pcall(framework.functions.update_visuals);
+            if not success then
+                circle.Visible, line.Visible = false, false;
+                framework.Target = nil;
+                if framework.status.visualError ~= tostring(reason) then warn("[Fust] " .. tostring(reason)); end;
+                framework.status.visualError = tostring(reason);
+            else
+                framework.status.visualError = nil;
+            end;
+        end);
+    end);
+    if not ok then framework.functions.unload(); error(failure, 0); end;
+    environment.FustStandalone = framework;
+    framework.functions.resolve_items();
+    return framework;
+end;
+
+framework.Unload = framework.functions.unload;
+framework.ResolveItems = framework.functions.resolve_items;
+return framework.functions.start();
